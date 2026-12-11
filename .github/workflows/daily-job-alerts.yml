@@ -1,0 +1,36 @@
+
+name: Daily Government and Software Job Alerts
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '30 2 * * *'
+    - cron: '30 9 * * *'
+
+jobs:
+  send-alerts:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Send Government Job Alerts
+        if: github.event_name == 'workflow_dispatch' || github.event.schedule == '30 2 * * *'
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          ALERT_TYPE: GOVERNMENT JOBS
+        run: python job_alerts.py
+
+      - name: Send Fresher Software Job Alerts
+        if: github.event_name == 'workflow_dispatch' || github.event.schedule == '30 9 * * *'
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          ALERT_TYPE: FRESHER SOFTWARE JOBS
+        run: python job_alerts.py
