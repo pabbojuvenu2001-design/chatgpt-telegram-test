@@ -1,5 +1,7 @@
 
 import os
+import re
+import json
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -7,101 +9,84 @@ from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from html import unescape
 
+# --------------------------------------------------
+# TELEGRAM CONFIGURATION
+# --------------------------------------------------
+
 BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
 
 IST = timezone(timedelta(hours=5, minutes=30))
 
-SEARCHES = {
-    "GOVERNMENT JOBS": [
-        "site:upsc.gov.in recruitment vacancy India",
-        "site:ssc.gov.in recruitment notification",
-        "site:ibps.in recruitment notification",
-        "site:rrbcdg.gov.in recruitment notification",
-        "Telangana government recruitment TGPSC notification",
-        "Telangana government jobs BTech ECE recruitment",
-    ],
-    "FRESHER SOFTWARE JOBS": [
-        "software developer fresher jobs India hiring",
-        "off campus hiring 2026 software engineer India",
-        "IT support testing QA fresher jobs India",
-        "graduate engineer trainee software India hiring",
-        "0 to 1 years software jobs Hyderabad India",
-        "fresher software jobs remote India",
-    ],
-}
+YOUTH_API = "https://mcp.youth4work.com/api/v1/public/tools"
+
+# --------------------------------------------------
+# GOVERNMENT JOB SEARCHES
+# --------------------------------------------------
+
+GOVERNMENT_SEARCHES = [
+    "site:upsc.gov.in recruitment notification",
+    "site:ssc.gov.in recruitment vacancy",
+    "site:ibps.in recruitment notification",
+    "site:rrbcdg.gov.in recruitment notification",
+    "site:tgpsc.gov.in recruitment notification",
+    "site:telangana.gov.in recruitment jobs",
+    "site:tspsc.gov.in recruitment notification",
+    "Telangana government BTech ECE recruitment notification",
+]
+
+GOVERNMENT_PORTALS = [
+    ("UPSC", "https://upsc.gov.in/"),
+    ("SSC", "https://ssc.gov.in/"),
+    ("IBPS", "https://www.ibps.in/"),
+    ("Railway Recruitment", "https://www.rrbcdg.gov.in/"),
+    ("Telangana Public Service Commission", "https://www.tgpsc.gov.in/"),
+    ("Telangana Government", "https://www.telangana.gov.in/"),
+]
+
+# --------------------------------------------------
+# FRESHER SOFTWARE JOB SEARCHES
+# Hyderabad first, then India and remote
+# --------------------------------------------------
+
+SOFTWARE_SEARCHES = [
+    ("software developer fresher Hyderabad", "full-time"),
+    ("graduate engineer trainee Hyderabad", "full-time"),
+    ("software testing QA fresher Hyderabad", "full-time"),
+    ("technical support fresher Hyderabad", "full-time"),
+    ("software developer fresher India", "full-time"),
+    ("off campus software engineer India", "full-time"),
+    ("software internship India", "internship"),
+    ("software developer work from home India", "work-from-home"),
+]
+
+SOFTWARE_SOURCES = [
+    ("FetchJobs - Fresher Jobs", "https://fetchjobs.in/fresher-jobs"),
+    ("FreshersOrbit", "https://www.freshersorbit.com/"),
+]
+
+# --------------------------------------------------
+# COMMON HELPERS
+# --------------------------------------------------
+
+def clean_text(value):
+    value = unescape(str(value or ""))
+    value = re.sub(r"<[^>]+>", " ", value)
+    value = re.sub(r"\s+", " ", value)
+    return value.strip()
 
 
-def get_feed(query):
-    params = urllib.parse.urlencode({
-        "q": query,
-        "hl": "en-IN",
-        "gl": "IN",
-        "ceid": "IN:en",
-    })
-
-    url = "https://news.google.com/rss/search?" + params
-
+def http_request(url, data=None, headers=None, timeout=25):
     request = urllib.request.Request(
         url,
-        headers={"User-Agent": "Mozilla/5.0"}
+        data=data,
+        headers=headers or {
+            "User-Agent": "Mozilla/5.0"
+        },
     )
 
-    with urllib.request.urlopen(request, timeout=25) as response:
-        return ET.fromstring(response.read())
-
-
-def collect_jobs(category):
-    results = []
-    seen = set()
-
-    cutoff = datetime.now(timezone.utc) - timedelta(days=3)
-
-    for query in SEARCHES[category]:
-        try:
-            root = get_feed(query)
-
-            for item in root.findall(".//item"):
-                title = unescape(item.findtext("title", ""))
-                link = item.findtext("link", "")
-                source = item.findtext("source", "Google News")
-                pub_date = item.findtext("pubDate", "")
-
-                if not title or not link:
-                    continue
-
-                key = title.strip().lower()
-
-                if key in seen:
-                    continue
-
-                try:
-                    published = parsedate_to_datetime(pub_date)
-
-                    if published < cutoff:
-                        continue
-
-                except (TypeError, ValueError):
-                    continue
-
-                seen.add(key)
-
-                results.append({
-                    "title": title,
-                    "link": link,
-                    "source": source,
-                    "date": published,
-                })
-
-        except Exception as error:
-            print(f"Feed error for {query}: {error}")
-
-    results.sort(
-        key=lambda job: job["date"],
-        reverse=True
-    )
-
-    return results
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        return response.read()
 
 
 def send_telegram(message):
@@ -116,64 +101,629 @@ def send_telegram(message):
         "disable_web_page_preview": "true",
     }).encode()
 
-    request = urllib.request.Request(url, data=data)
-
-    with urllib.request.urlopen(request, timeout=30) as response:
-        print(response.read().decode())
-
-
-def send_category_alert(category):
-    listings = collect_jobs(category)
-
-    today = datetime.now(IST).strftime("%d %b %Y")
-
-    message = (
-        f"📢 {category}\n"
-        f"📅 {today}\n\n"
+    response = http_request(
+        url,
+        data=data,
+        timeout=30
     )
 
-    if not listings:
-        message += (
-            "No recent listings found in today's feed check."
-        )
-    else:
-        for index, job in enumerate(listings[:10], 1):
-            message += (
-                f"{index}. {job['title']}\n"
-                f"Source: {job['source']}\n"
-                f"Published: {job['date'].strftime('%d %b %Y')}\n"
-                f"Feed link: {job['link']}\n\n"
-            )
+    result = json.loads(response.decode())
 
-    message += (
-        "\n⚠️ Important:\n"
-        "These are recent Google News RSS results, "
-        "not individually verified vacancies.\n"
-        "Check the official employer website for "
-        "eligibility, application deadline and vacancy status."
-    )
+    if not result.get("ok"):
+        raise RuntimeError(f"Telegram error: {result}")
+
+
+def send_message_with_entries(title, intro, entries, footer):
+    # Telegram text messages have a 4096-character limit.
+    # Keep a safety margin for the footer.
+    limit = 3900
+
+    message = title + "\n" + intro + "\n\n"
+
+    footer = "\n" + footer
+    available = limit - len(footer)
+
+    included = 0
+
+    for entry in entries:
+        candidate = message + entry + "\n\n"
+
+        if len(candidate) > available:
+            break
+
+        message = candidate
+        included += 1
+
+    if included == 0 and entries:
+        remaining = max(100, available - len(message) - 10)
+        message += entries[0][:remaining] + "\n\n"
+
+    message += footer
 
     send_telegram(message)
 
+    print(f"Telegram message sent: {title}")
+    print(f"Listings included: {included}")
+
+
+# --------------------------------------------------
+# GOVERNMENT JOB ALERTS
+# --------------------------------------------------
+
+def get_google_news_feed(query):
+    params = urllib.parse.urlencode({
+        "q": query,
+        "hl": "en-IN",
+        "gl": "IN",
+        "ceid": "IN:en",
+    })
+
+    url = "https://news.google.com/rss/search?" + params
+
+    raw = http_request(url)
+
+    return ET.fromstring(raw)
+
+
+def collect_government_jobs():
+    jobs = []
+    seen = set()
+
+    cutoff = datetime.now(timezone.utc) - timedelta(days=5)
+
+    for query in GOVERNMENT_SEARCHES:
+        try:
+            root = get_google_news_feed(query)
+
+            for item in root.findall(".//item"):
+                title = clean_text(
+                    item.findtext("title", "")
+                )
+
+                link = item.findtext("link", "")
+
+                description = clean_text(
+                    item.findtext("description", "")
+                )
+
+                source_node = item.find("source")
+
+                source = (
+                    clean_text(source_node.text)
+                    if source_node is not None
+                    else "Google News result"
+                )
+
+                pub_date = item.findtext("pubDate", "")
+
+                if not title or not link:
+                    continue
+
+                try:
+                    published = parsedate_to_datetime(pub_date)
+
+                    if published < cutoff:
+                        continue
+
+                except (TypeError, ValueError):
+                    continue
+
+                key = title.lower()
+
+                if key in seen:
+                    continue
+
+                seen.add(key)
+
+                jobs.append({
+                    "title": title,
+                    "link": link,
+                    "description": description,
+                    "source": source,
+                    "date": published,
+                })
+
+        except Exception as error:
+            print(f"Government feed error: {error}")
+
+    jobs.sort(
+        key=lambda job: job["date"],
+        reverse=True
+    )
+
+    return jobs
+
+
+def send_government_alert():
+    today = datetime.now(IST).strftime("%d %b %Y")
+
+    jobs = collect_government_jobs()
+
+    entries = []
+
+    for index, job in enumerate(jobs[:8], 1):
+        description = (
+            job["description"][:350]
+            if job["description"]
+            else "Description not available in search result."
+        )
+
+        entries.append(
+            f"{index}. {job['title']}\n"
+            f"Source: {job['source']}\n"
+            f"Published: {job['date'].astimezone(IST).strftime('%d %b %Y')}\n\n"
+            f"NOTICE SUMMARY\n{description}\n\n"
+            f"ELIGIBILITY: Check the official notification.\n"
+            f"SELECTION PROCESS: Check the official notification.\n"
+            f"APPLICATION DEADLINE: Check the official notification.\n\n"
+            f"NOTICE / SOURCE LINK:\n{job['link']}\n"
+        )
+
+    if not entries:
+        entries.append(
+            "No recent government recruitment search results "
+            "were found today. This does not mean there are no vacancies."
+        )
+
+    portals = "\n".join(
+        f"• {name}: {url}"
+        for name, url in GOVERNMENT_PORTALS
+    )
+
+    footer = (
+        "IMPORTANT:\n"
+        "These are recent search results from official-domain searches, "
+        "not individually verified vacancies. Open the source and confirm "
+        "the actual notification on the recruiting body's official website "
+        "before applying.\n\n"
+        "OFFICIAL RECRUITMENT PORTALS\n"
+        + portals
+    )
+
+    send_message_with_entries(
+        "🏛️ GOVERNMENT JOB ALERT - INDIA",
+        f"📅 {today}\nCentral Government + Telangana\n"
+        "B.Tech opportunities, including ECE where eligible.",
+        entries,
+        footer,
+    )
+
+
+# --------------------------------------------------
+# YOUTH4WORK PUBLIC JOB API
+# --------------------------------------------------
+
+def youth_api_request(endpoint, payload):
+    url = f"{YOUTH_API}/{endpoint}"
+
+    body = json.dumps(payload).encode()
+
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "User-Agent": "Mozilla/5.0",
+    }
+
+    raw = http_request(
+        url,
+        data=body,
+        headers=headers,
+        timeout=30
+    )
+
+    return json.loads(raw.decode())
+
+
+def find_job_list(data):
+    if isinstance(data, list):
+        return [
+            item for item in data
+            if isinstance(item, dict)
+        ]
+
+    if isinstance(data, dict):
+        for key in ("jobs", "results", "items", "data"):
+            value = data.get(key)
+
+            if isinstance(value, list):
+                return [
+                    item for item in value
+                    if isinstance(item, dict)
+                ]
+
+            if isinstance(value, dict):
+                found = find_job_list(value)
+
+                if found:
+                    return found
+
+    return []
+
+
+def get_job_field(job, *names):
+    for name in names:
+        value = job.get(name)
+
+        if value not in (None, "", [], {}):
+            if isinstance(value, (dict, list)):
+                return clean_text(
+                    json.dumps(value, ensure_ascii=False)
+                )
+
+            return clean_text(value)
+
+    return ""
+
+
+def get_job_id(job):
+    for key in ("job_id", "id", "jobId"):
+        value = job.get(key)
+
+        if value is not None:
+            return str(value)
+
+    return ""
+
+
+def fetch_job_details(job):
+    job_id = get_job_id(job)
+
+    if not job_id:
+        return job
+
+    try:
+        details = youth_api_request(
+            "get_job",
+            {"job_id": job_id}
+        )
+
+        if isinstance(details, dict):
+            # Handle common API response structures.
+            for key in ("data", "job", "result"):
+                if isinstance(details.get(key), dict):
+                    merged = dict(job)
+                    merged.update(details[key])
+                    return merged
+
+            merged = dict(job)
+            merged.update(details)
+
+            return merged
+
+    except Exception as error:
+        print(
+            f"Job details unavailable for {job_id}: {error}"
+        )
+
+    return job
+
+
+# --------------------------------------------------
+# FRESHER FILTER
+# --------------------------------------------------
+
+def is_fresher_job(job):
+    title = get_job_field(
+        job, "title", "job_title"
+    ).lower()
+
+    experience = get_job_field(
+        job,
+        "experience",
+        "experience_required",
+        "experience_level"
+    ).lower()
+
+    description = get_job_field(
+        job,
+        "description",
+        "job_description"
+    ).lower()
+
+    combined = " ".join(
+        (title, experience, description)
+    )
+
+    strict_exclusions = [
+        "5+ years",
+        "6+ years",
+        "7+ years",
+        "minimum 3 years",
+        "3-5 years",
+        "3 to 5 years",
+        "4-6 years",
+        "experienced professionals only",
+    ]
+
+    if any(term in combined for term in strict_exclusions):
+        return False
+
+    fresher_terms = [
+        "fresher",
+        "freshers",
+        "entry level",
+        "entry-level",
+        "0-1",
+        "0 to 1",
+        "0 year",
+        "no experience",
+        "graduate trainee",
+        "intern",
+    ]
+
+    if any(term in combined for term in fresher_terms):
+        return True
+
+    # Do not reject a listing just because experience
+    # is not disclosed. Clearly label it in the alert.
+    return not experience
+
+
+# --------------------------------------------------
+# RESUME SUGGESTIONS
+# --------------------------------------------------
+
+def make_resume_points(job):
+    title = get_job_field(
+        job, "title", "job_title"
+    ).lower()
+
+    skills = get_job_field(
+        job, "skills", "required_skills"
+    )
+
+    points = []
+
+    if skills:
+        points.append(
+            f"Highlight genuine projects and practical "
+            f"experience involving: {skills[:180]}."
+        )
+
+    if any(word in title for word in (
+        "developer", "engineer", "program"
+    )):
+        points.append(
+            "Showcase programming projects, debugging "
+            "and problem-solving skills."
+        )
+
+    elif any(word in title for word in (
+        "test", "qa"
+    )):
+        points.append(
+            "Highlight testing projects, test cases, "
+            "bug reporting and SQL knowledge."
+        )
+
+    elif any(word in title for word in (
+        "support", "technical"
+    )):
+        points.append(
+            "Highlight troubleshooting, technical "
+            "support and communication skills."
+        )
+
+    else:
+        points.append(
+            "Highlight relevant academic projects, "
+            "technical skills and practical experience."
+        )
+
+    return points[:2]
+
+
+# --------------------------------------------------
+# FORMAT SOFTWARE JOB DETAILS
+# --------------------------------------------------
+
+def format_software_job(job, number):
+    title = get_job_field(
+        job, "title", "job_title"
+    ) or "Job title not provided"
+
+    company = get_job_field(
+        job, "company", "company_name"
+    ) or "Not disclosed"
+
+    location = get_job_field(
+        job, "city", "location", "state"
+    ) or "Not disclosed"
+
+    experience = get_job_field(
+        job,
+        "experience",
+        "experience_required",
+        "experience_level"
+    ) or "Not disclosed - verify before applying"
+
+    salary = get_job_field(
+        job, "salary", "salary_range", "ctc"
+    ) or "Not disclosed"
+
+    skills = get_job_field(
+        job, "skills", "required_skills"
+    ) or "Not disclosed"
+
+    description = get_job_field(
+        job,
+        "description",
+        "job_description",
+        "details"
+    ) or "Full description not provided by listing"
+
+    posted = get_job_field(
+        job, "posted", "posted_date", "created_at"
+    ) or "Not disclosed"
+
+    job_type = get_job_field(
+        job, "type", "job_type"
+    ) or "Not disclosed"
+
+    apply_link = get_job_field(
+        job, "url", "job_url", "apply_url", "link"
+    )
+
+    how_to_apply = get_job_field(
+        job, "how_to_apply", "application_process"
+    )
+
+    if not apply_link.startswith(("http://", "https://")):
+        apply_link = "Application link not supplied by listing"
+
+    resume_points = make_resume_points(job)
+
+    resume_text = "\n".join(
+        f"• {point}"
+        for point in resume_points
+    )
+
+    return (
+        f"{number}. {title}\n"
+        f"Company: {company}\n"
+        f"Location: {location}\n"
+        f"Experience: {experience}\n"
+        f"Job type: {job_type}\n"
+        f"Salary: {salary}\n"
+        f"Posted: {posted}\n\n"
+        f"JOB DESCRIPTION\n"
+        f"{description[:550]}\n\n"
+        f"ELIGIBILITY / REQUIRED SKILLS\n"
+        f"{skills[:300]}\n\n"
+        f"APPLICATION PROCESS\n"
+        f"{how_to_apply[:200] if how_to_apply else 'Check the job page for application instructions.'}\n\n"
+        f"RESUME POINTS TO HIGHLIGHT\n"
+        f"{resume_text}\n\n"
+        f"APPLICATION LINK\n"
+        f"{apply_link}\n"
+        f"Source: Youth4work public job listing\n"
+    )
+
+
+# --------------------------------------------------
+# COLLECT SOFTWARE JOBS
+# --------------------------------------------------
+
+def collect_software_jobs():
+    results = []
+    seen = set()
+
+    for query, job_type in SOFTWARE_SEARCHES:
+        try:
+            response = youth_api_request(
+                "search_jobs",
+                {
+                    "query": query,
+                    "type": job_type
+                }
+            )
+
+            jobs = find_job_list(response)
+
+            print(
+                f"Search '{query}' returned {len(jobs)} listings."
+            )
+
+            for job in jobs:
+                job_id = get_job_id(job)
+
+                title = get_job_field(
+                    job, "title", "job_title"
+                )
+
+                if not title:
+                    continue
+
+                key = job_id or title.lower()
+
+                if key in seen:
+                    continue
+
+                if not is_fresher_job(job):
+                    continue
+
+                seen.add(key)
+
+                detailed_job = fetch_job_details(job)
+
+                results.append(detailed_job)
+
+        except Exception as error:
+            print(
+                f"Software search failed for '{query}': {error}"
+            )
+
+    return results
+
+
+# --------------------------------------------------
+# SEND SOFTWARE ALERT
+# --------------------------------------------------
+
+def send_software_alert():
+    today = datetime.now(IST).strftime("%d %b %Y")
+
+    jobs = collect_software_jobs()
+
+    entries = []
+
+    for index, job in enumerate(jobs[:5], 1):
+        entries.append(
+            format_software_job(job, index)
+        )
+
+    if not entries:
+        entries.append(
+            "No matching fresher listings were returned "
+            "by the job feed today.\n\n"
+            "This does not mean there are no vacancies. "
+            "Check the additional job sources below."
+        )
+
+    additional_sources = "\n".join(
+        f"• {name}: {url}"
+        for name, url in SOFTWARE_SOURCES
+    )
+
+    footer = (
+        "SOURCE AND VERIFICATION:\n"
+        "Job details above come from Youth4work public listings. "
+        "Its coverage is limited to listings available on that service. "
+        "The application link may be a job-portal page rather than the "
+        "employer's own careers page. Verify the employer, eligibility "
+        "and vacancy status before applying.\n\n"
+        "ADDITIONAL FRESHER JOB SOURCES\n"
+        + additional_sources
+    )
+
+    send_message_with_entries(
+        "💻 FRESHER SOFTWARE JOB ALERT - INDIA",
+        f"📅 {today}\n"
+        "Experience target: Freshers / 0-1 year\n"
+        "Priority: Hyderabad, then India and remote.",
+        entries,
+        footer,
+    )
+
+
+# --------------------------------------------------
+# MAIN WORKFLOW
+# --------------------------------------------------
 
 def main():
     alert_type = os.environ.get(
         "ALERT_TYPE", "ALL"
     ).upper()
 
-    if alert_type == "ALL":
-        categories = list(SEARCHES.keys())
+    print(f"Starting job alert: {alert_type}")
 
-    elif alert_type in SEARCHES:
-        categories = [alert_type]
+    if alert_type in ("ALL", "GOVERNMENT JOBS"):
+        send_government_alert()
 
-    else:
-        raise ValueError(
-            f"Unknown alert type: {alert_type}"
-        )
+    if alert_type in ("ALL", "FRESHER SOFTWARE JOBS"):
+        send_software_alert()
 
-    for category in categories:
-        send_category_alert(category)
+    print("Job alert workflow completed.")
 
 
 if __name__ == "__main__":
